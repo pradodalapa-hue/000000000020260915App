@@ -158,7 +158,7 @@
             border-radius: 10px;
             padding: 10px;
             margin-bottom: 14px;
-            max-height: 160px;
+            max-height: 180px;
             overflow-y: auto;
         }
         .divida-item {
@@ -255,6 +255,8 @@
 
     const ROOT_PATH = "comunidade_monte_hebron_2027";
     const refComunitarios = db.ref(`${ROOT_PATH}/comunitarios`);
+    const refMembros = db.ref(`${ROOT_PATH}/membros`);
+    const refFamilias = db.ref(`${ROOT_PATH}/familias`);
     const STORAGE_KEY_USER = "loja_comunidade_usuario_ativo";
 
     const SERVIDOR_HOST = (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") 
@@ -262,11 +264,14 @@
         : `http://${window.location.hostname}:8080`;
 
     let comunitariosMap = {};
+    let membrosMap = {};
+    let familiasMap = {};
     let comunitarioAtivoKey = "";
-    let dividaListenerRef = null;
+    let usuarioParamGlobal = "";
     let valorCongelado = null;
     let valorUrlFixo = 0;
     let pagamentoAprovado = false;
+    let ultimoPayloadGerado = "";
 
     function sanitizarValor(entrada) {
         if (typeof entrada === 'number') return isNaN(entrada) ? 0 : entrada;
@@ -282,7 +287,12 @@
             .trim()
             .toLowerCase()
             .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "");
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/\s+/g, " ");
+    }
+
+    function sanitizarChave(chave) {
+        return (chave || "").toString().trim().replace(/[.#$/[\]]/g, "_");
     }
 
     function gerarPayload(valor, chavePixCustom) {
@@ -301,7 +311,7 @@
     function iniciarTimer(duracaoEmSegundos) {
         let timer = duracaoEmSegundos;
         const display = document.getElementById('timer');
-        if(window.timerInterval) clearInterval(window.timerInterval);
+        if (window.timerInterval) clearInterval(window.timerInterval);
         window.timerInterval = setInterval(() => {
             let minutos = parseInt(timer / 60, 10);
             let segundos = parseInt(timer % 60, 10);
@@ -316,29 +326,138 @@
     function processarPix(valor, chavePersonalizada) {
         if (!valor || valor <= 0) {
             document.getElementById('pagamento-area').style.display = 'none';
+            ultimoPayloadGerado = "";
             return;
         }
         const pix = gerarPayload(valor, chavePersonalizada);
         document.getElementById('pagamento-area').style.display = 'block';
-        document.getElementById('qr-box').innerHTML = "";
-        
-        new QRCode(document.getElementById('qr-box'), { 
-            text: pix, 
-            width: 98, 
-            height: 98,
-            colorDark: "#000000",
-            colorLight: "#ffffff",
-            correctLevel: QRCode.CorrectLevel.M
-        });
 
-        document.getElementById('pix-texto').innerText = pix;
-        iniciarTimer(300);
+        if (pix !== ultimoPayloadGerado) {
+            ultimoPayloadGerado = pix;
+            document.getElementById('qr-box').innerHTML = "";
+            new QRCode(document.getElementById('qr-box'), { 
+                text: pix, 
+                width: 98, 
+                height: 98,
+                colorDark: "#000000",
+                colorLight: "#ffffff",
+                correctLevel: QRCode.CorrectLevel.M
+            });
+            document.getElementById('pix-texto').innerText = pix;
+            iniciarTimer(300);
+        }
     }
 
-    function extrairItensDivida(dividaNode) {
-        if (!dividaNode || typeof dividaNode !== "object") return [];
-        const arr = Array.isArray(dividaNode) ? dividaNode : Object.values(dividaNode);
-        return arr.filter(item => item && typeof item === "object");
+    function extrairItensLista(noObj) {
+        if (!noObj || typeof noObj !== "object") return [];
+        if (Array.isArray(noObj)) {
+            return noObj
+                .map((item, idx) => (item && typeof item === "object" ? { chave: String(idx), item } : null))
+                .filter(Boolean);
+        }
+        return Object.entries(noObj)
+            .filter(([, item]) => item && typeof item === "object")
+            .map(([chave, item]) => ({ chave, item }));
+    }
+
+    function obterIdsDoComunitario(chaveComunitario) {
+        const dados = comunitariosMap[chaveComunitario] || {};
+        const ids = new Set(
+            [chaveComunitario, dados.id, dados._noKey, dados.usuario]
+                .map(x => sanitizarChave(x))
+                .filter(Boolean)
+        );
+        return ids;
+    }
+
+    function coletarPendenciasDoComunitario(chaveComunitario) {
+        const dados = comunitariosMap[chaveComunitario] || {};
+        const idsPossiveis = obterIdsDoComunitario(chaveComunitario);
+        const nomeAlvo = normalizarTexto(dados.nomeCompleto || `${dados.nome || ""} ${dados.sobrenome || ""}`);
+        const itensPorId = {};
+
+        const adicionarItem = (caminhoBase, chaveItem, item) => {
+            if (!item || typeof item !== "object") return;
+            const idUnico = sanitizarChave(item.id || chaveItem || `${caminhoBase}_${Math.random()}`);
+            const statusNorm = normalizarTexto(item.status || "aberta");
+            const ehPago = statusNorm === "paga" || statusNorm === "pago";
+            const ehPenalidade = normalizarTexto(item.tipo || "") === "penalidade";
+            const valorNum = sanitizarValor(item.valor);
+
+            if (!itensPorId[idUnico]) {
+                itensPorId[idUnico] = {
+                    id: idUnico,
+                    ...item,
+                    valorNum,
+                    ehPago,
+                    ehPenalidade,
+                    caminhos: [`${caminhoBase}/${chaveItem}`]
+                };
+            } else {
+                itensPorId[idUnico] = {
+                    ...itensPorId[idUnico],
+                    ...item,
+                    valorNum: Math.max(itensPorId[idUnico].valorNum, valorNum),
+                    ehPago: itensPorId[idUnico].ehPago || ehPago,
+                    ehPenalidade: itensPorId[idUnico].ehPenalidade || ehPenalidade,
+                    caminhos: [...new Set([...itensPorId[idUnico].caminhos, `${caminhoBase}/${chaveItem}`])]
+                };
+            }
+        };
+
+        // 1. Verifica em todos os nós de comunitarios que correspondem ao morador (infracoes e divida)
+        Object.entries(comunitariosMap).forEach(([cKey, cObj]) => {
+            if (!cObj || typeof cObj !== "object") return;
+            const cKeySan = sanitizarChave(cKey);
+            const cIdSan = sanitizarChave(cObj.id);
+            const cNome = normalizarTexto(cObj.nomeCompleto || `${cObj.nome || ""} ${cObj.sobrenome || ""}`);
+
+            const bateMorador =
+                idsPossiveis.has(cKeySan) ||
+                (cIdSan && idsPossiveis.has(cIdSan)) ||
+                (nomeAlvo && cNome === nomeAlvo);
+
+            if (bateMorador) {
+                extrairItensLista(cObj.infracoes).forEach(({ chave, item }) => {
+                    adicionarItem(`${ROOT_PATH}/comunitarios/${cKey}/infracoes`, chave, item);
+                });
+                extrairItensLista(cObj.divida).forEach(({ chave, item }) => {
+                    adicionarItem(`${ROOT_PATH}/comunitarios/${cKey}/divida`, chave, item);
+                });
+            }
+        });
+
+        // 2. Verifica em membros/{id}/infracoes e divida
+        idsPossiveis.forEach(idKey => {
+            const mObj = membrosMap[idKey];
+            if (mObj && typeof mObj === "object") {
+                extrairItensLista(mObj.infracoes).forEach(({ chave, item }) => {
+                    adicionarItem(`${ROOT_PATH}/membros/${idKey}/infracoes`, chave, item);
+                });
+                extrairItensLista(mObj.divida).forEach(({ chave, item }) => {
+                    adicionarItem(`${ROOT_PATH}/membros/${idKey}/divida`, chave, item);
+                });
+            }
+        });
+
+        // 3. Verifica dentro de familias/*/membros/*/infracoes e divida
+        Object.entries(familiasMap).forEach(([fKey, fObj]) => {
+            if (!fObj || typeof fObj !== "object" || !fObj.membros) return;
+            extrairItensLista(fObj.membros).forEach(({ chave: mSubKey, item: mSubItem }) => {
+                const mid = sanitizarChave(mSubItem.id || mSubItem.comunitarioId || "");
+                const mnome = normalizarTexto(mSubItem.nomeCompleto || `${mSubItem.nome || ""} ${mSubItem.sobrenome || ""}`);
+                if ((mid && idsPossiveis.has(mid)) || (nomeAlvo && mnome === nomeAlvo)) {
+                    extrairItensLista(mSubItem.infracoes).forEach(({ chave: infKey, item: infItem }) => {
+                        adicionarItem(`${ROOT_PATH}/familias/${fKey}/membros/${mSubKey}/infracoes`, infKey, infItem);
+                    });
+                    extrairItensLista(mSubItem.divida).forEach(({ chave: divKey, item: divItem }) => {
+                        adicionarItem(`${ROOT_PATH}/familias/${fKey}/membros/${mSubKey}/divida`, divKey, divItem);
+                    });
+                }
+            });
+        });
+
+        return Object.values(itensPorId);
     }
 
     function atualizarCabecalhoMorador(chaveComunitario) {
@@ -347,82 +466,74 @@
         const subEl = document.getElementById('subMorador');
 
         if (!chaveComunitario || !comunitariosMap[chaveComunitario]) {
-            nomeEl.innerText = "Conta não identificada";
-            subEl.innerText = "Abra o link enviado para o seu cadastro";
+            nomeEl.innerText = usuarioParamGlobal ? usuarioParamGlobal.toUpperCase() : "Conta não identificada";
+            subEl.innerText = "Comunidade Monte Hebrom";
             return;
         }
 
-        nomeEl.innerText = dados.nomeCompleto || dados.nome || dados.usuario || "Morador";
-        subEl.innerText = dados.casaLabel ? `${dados.casaLabel} • Comunidade Monte Hebrom` : "Comunidade Monte Hebrom";
+        nomeEl.innerText = dados.nomeCompleto || `${dados.nome || ""} ${dados.sobrenome || ""}`.trim() || dados.usuario || "Morador";
+        const casaInfo = dados.numeroCasa ? `CASA Nº ${String(dados.numeroCasa).padStart(2, "0")}` : (dados.casaLabel || "");
+        subEl.innerText = casaInfo ? `${casaInfo} • Comunidade Monte Hebrom` : "Comunidade Monte Hebrom";
     }
 
-    function ouvirNoDividaDoComunitario(chaveComunitario) {
-        if (dividaListenerRef) {
-            dividaListenerRef.off();
-            dividaListenerRef = null;
-        }
+    function renderizarPendenciasEValor() {
+        if (pagamentoAprovado) return;
 
-        comunitarioAtivoKey = chaveComunitario || "";
         atualizarCabecalhoMorador(comunitarioAtivoKey);
 
-        if (!comunitarioAtivoKey) {
-            document.getElementById('box-lista-dividas').style.display = 'none';
-            return;
+        const todosItens = comunitarioAtivoKey ? coletarPendenciasDoComunitario(comunitarioAtivoKey) : [];
+        const abertos = todosItens.filter(i => !i.ehPago);
+        const abertosComValor = abertos.filter(i => !i.ehPenalidade && i.valorNum > 0);
+
+        const totalCalculado = abertosComValor.reduce((acc, i) => acc + i.valorNum, 0);
+        const valorFinal = totalCalculado > 0 ? totalCalculado : valorUrlFixo;
+
+        const boxLista = document.getElementById('box-lista-dividas');
+
+        if (abertos.length > 0) {
+            boxLista.style.display = 'block';
+            boxLista.innerHTML = abertos.map(item => {
+                const temValor = !item.ehPenalidade && item.valorNum > 0;
+                const valFmt = "R$ " + item.valorNum.toFixed(2).replace('.', ',');
+                return `
+                    <div class="divida-item">
+                        <div>
+                            <div class="divida-motivo">${item.motivo || item.titulo || "Infração / Pendência"}</div>
+                            <div class="divida-meta">${item.data || "-"} ${item.observacao ? "• " + item.observacao : ""}</div>
+                        </div>
+                        <div class="${temValor ? "divida-valor" : "divida-penalidade"}">
+                            ${temValor ? valFmt : (item.penalidade || "REGISTRO")}
+                        </div>
+                    </div>
+                `;
+            }).join("");
+        } else if (valorFinal > 0) {
+            boxLista.style.display = 'block';
+            boxLista.innerHTML = `
+                <div class="divida-item">
+                    <div>
+                        <div class="divida-motivo">Pendência / Infração Selecionada</div>
+                        <div class="divida-meta">Pagamento via Pix</div>
+                    </div>
+                    <div class="divida-valor">R$ ${valorFinal.toFixed(2).replace('.', ',')}</div>
+                </div>
+            `;
+        } else if (comunitarioAtivoKey) {
+            boxLista.style.display = 'block';
+            boxLista.innerHTML = `<div style="text-align:center; color:#10b981; font-size:0.78rem; font-weight:700; padding:6px;">Você não possui pendências em aberto.</div>`;
+        } else {
+            boxLista.style.display = 'none';
         }
 
-        try {
-            localStorage.setItem(STORAGE_KEY_USER, comunitarioAtivoKey);
-        } catch (e) {}
-
-        const caminhoDivida = `${ROOT_PATH}/comunitarios/${comunitarioAtivoKey}/divida`;
-        dividaListenerRef = db.ref(caminhoDivida);
-
-        dividaListenerRef.on("value", snap => {
-            const dadosDivida = snap.val();
-            const itens = extrairItensDivida(dadosDivida);
-            const abertos = itens.filter(i => (i.status || "ABERTA") !== "PAGA");
-
-            const boxLista = document.getElementById('box-lista-dividas');
-            if (abertos.length > 0) {
-                boxLista.style.display = 'block';
-                boxLista.innerHTML = abertos.map(item => {
-                    const ehValor = item.tipo === "VALOR";
-                    const valFmt = "R$ " + Number(item.valor || 0).toFixed(2).replace('.', ',');
-                    return `
-                        <div class="divida-item">
-                            <div>
-                                <div class="divida-motivo">${item.motivo || "Registro na conta"}</div>
-                                <div class="divida-meta">${item.data || "-"} ${item.observacao ? "• " + item.observacao : ""}</div>
-                            </div>
-                            <div class="${ehValor ? "divida-valor" : "divida-penalidade"}">
-                                ${ehValor ? valFmt : (item.penalidade || "REGISTRO")}
-                            </div>
-                        </div>
-                    `;
-                }).join("");
-            } else {
-                boxLista.style.display = 'block';
-                boxLista.innerHTML = `<div style="text-align:center; color:#10b981; font-size:0.78rem; font-weight:700; padding:6px;">Você não possui pendências em aberto.</div>`;
-            }
-
-            const totalDivida = abertos
-                .filter(i => i.tipo === "VALOR")
-                .reduce((acc, i) => acc + Number(i.valor || 0), 0);
-
-            const valorFinal = totalDivida > 0 ? totalDivida : valorUrlFixo;
-
-            if (!pagamentoAprovado) {
-                if (valorFinal > 0) {
-                    valorCongelado = valorFinal;
-                    document.getElementById('valorManual').value = "R$ " + valorFinal.toFixed(2).replace('.', ',');
-                    processarPix(valorFinal, CHAVE);
-                } else {
-                    valorCongelado = null;
-                    document.getElementById('valorManual').value = "R$ 0,00";
-                    document.getElementById('pagamento-area').style.display = 'none';
-                }
-            }
-        });
+        if (valorFinal > 0) {
+            valorCongelado = valorFinal;
+            document.getElementById('valorManual').value = "R$ " + valorFinal.toFixed(2).replace('.', ',');
+            processarPix(valorFinal, CHAVE);
+        } else {
+            valorCongelado = null;
+            document.getElementById('valorManual').value = "R$ 0,00";
+            document.getElementById('pagamento-area').style.display = 'none';
+        }
     }
 
     function resolverChaveUsuario(entradas, usuarioParam) {
@@ -431,49 +542,73 @@
             salvo = localStorage.getItem(STORAGE_KEY_USER) || "";
         } catch (e) {}
 
-        const candidato = normalizarTexto(usuarioParam || salvo);
-        if (candidato) {
-            const achada = entradas.find(([k, c]) =>
-                normalizarTexto(k) === candidato ||
-                normalizarTexto(c.usuario) === candidato ||
-                normalizarTexto(c.nome) === candidato ||
-                normalizarTexto(c.nomeCompleto).includes(candidato)
+        const candidatos = [usuarioParam, salvo].map(c => normalizarTexto(c)).filter(Boolean);
+
+        for (const cand of candidatos) {
+            const achadaExata = entradas.find(([k, c]) =>
+                normalizarTexto(k) === cand ||
+                normalizarTexto(c.id) === cand ||
+                normalizarTexto(c.usuario) === cand ||
+                normalizarTexto(c.nome) === cand ||
+                normalizarTexto(c.nomeCompleto) === cand
             );
-            if (achada) return achada[0];
+            if (achadaExata) return achadaExata[0];
+
+            const achadaParcial = entradas.find(([k, c]) =>
+                normalizarTexto(c.nomeCompleto).includes(cand) ||
+                cand.includes(normalizarTexto(c.nomeCompleto))
+            );
+            if (achadaParcial) return achadaParcial[0];
         }
 
-        const comDivida = entradas.find(([, c]) =>
-            extrairItensDivida(c.divida).some(i => (i.status || "ABERTA") !== "PAGA" && Number(i.valor || 0) > 0)
-        );
-        return comDivida ? comDivida[0] : (entradas[0] ? entradas[0][0] : "");
+        return entradas[0] ? entradas[0][0] : "";
     }
 
-    function iniciarEscutaUsuario(usuarioParam) {
+    function iniciarEscutaDados(usuarioParam) {
+        usuarioParamGlobal = usuarioParam || "";
+
+        const tentarResolverEAtualizar = () => {
+            const entradas = Object.entries(comunitariosMap).filter(([, v]) => v && typeof v === "object");
+            if (entradas.length > 0) {
+                const escolhida = resolverChaveUsuario(entradas, usuarioParamGlobal);
+                if (escolhida) {
+                    comunitarioAtivoKey = escolhida;
+                    try {
+                        localStorage.setItem(STORAGE_KEY_USER, comunitarioAtivoKey);
+                    } catch (e) {}
+                }
+            }
+            renderizarPendenciasEValor();
+        };
+
         refComunitarios.on("value", snap => {
             comunitariosMap = snap.val() || {};
-            const entradas = Object.entries(comunitariosMap).filter(([, v]) => v && typeof v === "object");
+            tentarResolverEAtualizar();
+        });
 
-            if (!comunitarioAtivoKey && entradas.length > 0) {
-                const escolhida = resolverChaveUsuario(entradas, usuarioParam);
-                if (escolhida) {
-                    ouvirNoDividaDoComunitario(escolhida);
-                }
-            } else if (comunitarioAtivoKey) {
-                atualizarCabecalhoMorador(comunitarioAtivoKey);
-            }
+        refMembros.on("value", snap => {
+            membrosMap = snap.val() || {};
+            renderizarPendenciasEValor();
+        });
+
+        refFamilias.on("value", snap => {
+            familiasMap = snap.val() || {};
+            renderizarPendenciasEValor();
         });
     }
 
     function quitarDividaNoFirebase() {
-        if (!comunitarioAtivoKey || !comunitariosMap[comunitarioAtivoKey]) return;
-        const c = comunitariosMap[comunitarioAtivoKey];
-        if (!c.divida || typeof c.divida !== "object") return;
-
+        if (!comunitarioAtivoKey) return;
+        const itens = coletarPendenciasDoComunitario(comunitarioAtivoKey);
         const updates = {};
-        Object.entries(c.divida).forEach(([divId, item]) => {
-            if (item && (item.status || "ABERTA") !== "PAGA") {
-                updates[`${ROOT_PATH}/comunitarios/${comunitarioAtivoKey}/divida/${divId}/status`] = "PAGA";
-                updates[`${ROOT_PATH}/comunitarios/${comunitarioAtivoKey}/divida/${divId}/pagoEm`] = new Date().toISOString();
+        const agoraIso = new Date().toISOString();
+
+        itens.forEach(item => {
+            if (!item.ehPago && Array.isArray(item.caminhos)) {
+                item.caminhos.forEach(caminho => {
+                    updates[`${caminho}/status`] = "paga";
+                    updates[`${caminho}/pagoEm`] = agoraIso;
+                });
             }
         });
 
@@ -537,13 +672,13 @@
             processarPix(valorCongelado, CHAVE);
         }
 
-        iniciarEscutaUsuario(usuarioParam);
+        iniciarEscutaDados(usuarioParam);
         conectarMotorNativo();
     });
 
     function mostrarPagamentoAprovado() {
         pagamentoAprovado = true;
-        if(window.timerInterval) clearInterval(window.timerInterval);
+        if (window.timerInterval) clearInterval(window.timerInterval);
 
         quitarDividaNoFirebase();
 
